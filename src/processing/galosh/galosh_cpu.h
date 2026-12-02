@@ -139,11 +139,6 @@ static inline int omp_get_thread_num(void) { return 0; }
 static inline double omp_get_wtime(void)
 { return (double)clock() / (double)CLOCKS_PER_SEC; }
 #endif
-/* [arm-neon] These legacy SSE includes are unused by the scalar pipeline; the
- * x86-only AVX2 LOESS path below includes immintrin.h itself.  Guard them so
- * aarch64 builds don't pull in x86 intrinsics headers.  x86 builds unchanged. */
-#if defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)
-
 /* MLV-App: the reference build prints per-call diagnostics to stderr; silence
  * them unless GALOSH_DIAG is set, so the app's console stays clean. */
 static void galosh_diag(const char *fmt, ...)
@@ -161,6 +156,10 @@ static void galosh_diag(const char *fmt, ...)
   va_end(ap);
 }
 
+/* [arm-neon] These legacy SSE includes are unused by the scalar pipeline; the
+ * x86-only AVX2 LOESS path below includes immintrin.h itself.  Guard them so
+ * aarch64 builds don't pull in x86 intrinsics headers.  x86 builds unchanged. */
+#if defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)
 #include <xmmintrin.h>  /* SSE  */
 #include <emmintrin.h>  /* SSE2 */
 #include <pmmintrin.h>  /* SSE3: _mm_hadd_ps */
