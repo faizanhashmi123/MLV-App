@@ -218,6 +218,33 @@ static Buf mkbuf(VkDeviceSize sz, VkBufferUsageFlags use, VkMemoryPropertyFlags 
     VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, \
     VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
 
+/* Persistent buffers for clip-level inverse GAT LUT caching across frames.
+ * Allocated outside g_live_bufs so per-frame cleanup preserves the cached LUT
+ * while (alpha, sigma_sq) remain unchanged. */
+static Buf g_lut_d = {0}, g_lut_x = {0}, g_lut_p = {0};
+static int g_lut_built = 0;
+static float g_cached_lut_alpha = -1.0f;
+static float g_cached_lut_sigma_sq = -1.0f;
+
+static Buf mkbuf_static(VkDeviceSize sz, VkBufferUsageFlags use, VkMemoryPropertyFlags props)
+{
+  Buf b; b.size = sz;
+  VkBufferCreateInfo bi = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+                            .size = sz, .usage = use,
+                            .sharingMode = VK_SHARING_MODE_EXCLUSIVE };
+  CHECK(vkCreateBuffer(g_dev, &bi, NULL, &b.buf));
+  VkMemoryRequirements mr; vkGetBufferMemoryRequirements(g_dev, b.buf, &mr);
+  VkMemoryAllocateInfo mai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                               .allocationSize = mr.size,
+                               .memoryTypeIndex = find_mem(mr.memoryTypeBits, props) };
+  CHECK(vkAllocateMemory(g_dev, &mai, NULL, &b.mem));
+  CHECK(vkBindBufferMemory(g_dev, b.buf, b.mem, 0));
+  return b;
+}
+#define DEVBUF_STATIC(sz) mkbuf_static((sz), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | \
+    VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, \
+    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
+
 /* ================= pipelines ================= */
 typedef struct {
   const char     *spv;      /* shaders/<spv>.spv */
@@ -1037,8 +1064,15 @@ static int galosh_vk_run(const float *input, float *output,
   Buf raw     = DEVBUF(full_f);
   Buf ch0 = DEVBUF(ch_f), ch1 = DEVBUF(ch_f), ch2 = DEVBUF(ch_f), ch3 = DEVBUF(ch_f);
   Buf params  = DEVBUF(PARAMS_SIZE * 4);
-  Buf lut_d   = DEVBUF(GAT_LUT_SIZE * 4), lut_x = DEVBUF(GAT_LUT_SIZE * 4);
-  Buf lut_p   = DEVBUF(8 * 4);
+  if(!g_lut_d.buf)
+  {
+    g_lut_d = DEVBUF_STATIC(GAT_LUT_SIZE * 4);
+    g_lut_x = DEVBUF_STATIC(GAT_LUT_SIZE * 4);
+    g_lut_p = DEVBUF_STATIC(8 * 4);
+    g_lut_built = 0;
+  }
+  const int rebuild_lut = ext_model && (!g_lut_built
+      || g_cached_lut_alpha != alpha_ext || g_cached_lut_sigma_sq != sig_ext);
   Buf part    = DEVBUF(N_REDUCE_WG * 5 * 2 * sizeof(float));  /* Kahan (sum,comp) f32 pairs */
   Buf part_r  = DEVBUF(N_REDUCE_WG * 2 * 2 * sizeof(float));  /* Kahan (sum,comp) f32 pairs */
   Buf dt_hist = DEVBUF(4096 * 4);
@@ -1087,8 +1121,8 @@ static int galosh_vk_run(const float *input, float *output,
   (void)B;
   VkDescriptorSet s_dt_hist  = SET(K_NE_DT_HIST, &raw, &dt_hist);
   VkDescriptorSet s_dt_fin   = SET(K_NE_DT_FIN, &dt_hist, &params);
-  VkDescriptorSet s_lut      = SET(K_LUT_BUILD, &params, &lut_d, &lut_x, &lut_p);
-  VkDescriptorSet s_lut_fin  = SET(K_LUT_FIN, &lut_d, &lut_p);
+  VkDescriptorSet s_lut      = SET(K_LUT_BUILD, &params, &g_lut_d, &g_lut_x, &g_lut_p);
+  VkDescriptorSet s_lut_fin  = SET(K_LUT_FIN, &g_lut_d, &g_lut_p);
   VkDescriptorSet s_gat      = SET(K_GAT_FWD, &raw, &in_gat, &ch0, &ch1, &ch2, &ch3, &params);
   VkDescriptorSet s_sig_h    = SET(K_SIGMA_HIST, &in_gat, &sigma_hist);
   VkDescriptorSet s_sig_f    = SET(K_SIGMA_FIN, &sigma_hist, &params);
@@ -1146,20 +1180,20 @@ static int galosh_vk_run(const float *input, float *output,
                                      &A3a, &A3b, &A3c, &CdenF1, &CdenF2, &CdenF3);
   VkDescriptorSet s_inv_full    = SET(K_INV_FULL, &L_cs_den,
                                       &CdenF1, &CdenF2, &CdenF3, &raw,
-                                      &lut_d, &lut_x, &lut_p, &params);
+                                      &g_lut_d, &g_lut_x, &g_lut_p, &params);
   /* [vk-fuse] fused ladder sets */
   VkDescriptorSet s_inv_a_raw = SET(K_INV_FULL_ANCHOR, &L_cs_den,
                                     &C01, &C02, &C03, &raw,
-                                    &lut_d, &lut_x, &lut_p, &params);
+                                    &g_lut_d, &g_lut_x, &g_lut_p, &params);
   VkDescriptorSet s_inv_a1 = SET(K_INV_FULL_ANCHOR, &L_cs_den,
                                  &A1a, &A1b, &A1c, &raw,
-                                 &lut_d, &lut_x, &lut_p, &params);
+                                 &g_lut_d, &g_lut_x, &g_lut_p, &params);
   VkDescriptorSet s_inv_a2 = SET(K_INV_FULL_ANCHOR, &L_cs_den,
                                  &A2a, &A2b, &A2c, &raw,
-                                 &lut_d, &lut_x, &lut_p, &params);
+                                 &g_lut_d, &g_lut_x, &g_lut_p, &params);
   VkDescriptorSet s_inv_a3 = SET(K_INV_FULL_ANCHOR, &L_cs_den,
                                  &A3a, &A3b, &A3c, &raw,
-                                 &lut_d, &lut_x, &lut_p, &params);
+                                 &g_lut_d, &g_lut_x, &g_lut_p, &params);
   VkDescriptorSet s_L1_f16    = SET(K_F16_BOX2_FULL, &L_cs_den, &L1f);
   VkDescriptorSet s_C1lvl_f16 = SET(K_F16_BOX2_3P_FULL, &Cf1, &Cf2, &Cf3,
                                     &C11, &C12, &C13);
@@ -1226,8 +1260,14 @@ static int galosh_vk_run(const float *input, float *output,
   PCI(0, W); PCI(1, H);
   dispatch_k(cb, K_GAT_FWD, s_gat, pc, 2,
              (uint32_t)AUP(W, 16), (uint32_t)AUP(H, 16), 1, "K_O32_P1a gat_full");
-  dispatch_k(cb, K_LUT_BUILD, s_lut, NULL, 0, GAT_LUT_SIZE / 256, 1, 1, "K_O32_P0c build_inv_lut");
-  dispatch_k(cb, K_LUT_FIN, s_lut_fin, NULL, 0, 1, 1, 1, "K_O32_P0d lut_finalize");
+  if(rebuild_lut)
+  {
+    dispatch_k(cb, K_LUT_BUILD, s_lut, NULL, 0, GAT_LUT_SIZE / 256, 1, 1, "K_O32_P0c build_inv_lut");
+    dispatch_k(cb, K_LUT_FIN, s_lut_fin, NULL, 0, 1, 1, 1, "K_O32_P0d lut_finalize");
+    g_lut_built = 1;
+    g_cached_lut_alpha = alpha_ext;
+    g_cached_lut_sigma_sq = sig_ext;
+  }
   PCI(0, W); PCI(1, H);
   /* [iGPU-opt] two-stage sigma_per_cfa (bit-identical to the single-WG
    * original: histogram counts are order-independent).  WG count scales
@@ -1535,6 +1575,12 @@ void galosh_vulkan_shutdown(void)
   {
     vkDeviceWaitIdle(g_dev);
     galosh_destroy_live_bufs();
+    if(g_lut_d.buf) { vkDestroyBuffer(g_dev, g_lut_d.buf, NULL); vkFreeMemory(g_dev, g_lut_d.mem, NULL); g_lut_d.buf = VK_NULL_HANDLE; }
+    if(g_lut_x.buf) { vkDestroyBuffer(g_dev, g_lut_x.buf, NULL); vkFreeMemory(g_dev, g_lut_x.mem, NULL); g_lut_x.buf = VK_NULL_HANDLE; }
+    if(g_lut_p.buf) { vkDestroyBuffer(g_dev, g_lut_p.buf, NULL); vkFreeMemory(g_dev, g_lut_p.mem, NULL); g_lut_p.buf = VK_NULL_HANDLE; }
+    g_lut_built = 0;
+    g_cached_lut_alpha = -1.0f;
+    g_cached_lut_sigma_sq = -1.0f;
     for(int i = 0; i < K_COUNT; i++)
     {
       if(g_k[i].pipe) vkDestroyPipeline(g_dev, g_k[i].pipe, NULL);
