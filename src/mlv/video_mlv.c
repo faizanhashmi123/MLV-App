@@ -557,40 +557,57 @@ void getMlvRawFrameFloat(mlvObject_t * video, uint64_t frameIndex, float * outpu
 /* Levels for the GALOSH bridge.  The DNG writer stores the native sensor
  * levels in llrawproc->dng_black_level/white_level and the corresponding bit
  * depth in dng_bit_depth; getMlvRawFrameFloat() shifts the raw image to
- * 16-bit.  Use the same pair so GALOSH sees exactly the normalization the
- * reference DNG tool uses (no processing->white_level 0.993 highlight bias). */
+ * 16-bit.  Deriving levels deterministically from RAWI metadata (including
+ * Dual ISO make_14bit and restricted-range scaling) prevents non-atomic torn
+ * reads and Dual ISO / restricted-range flip-flops across slider changes and reloads. */
 void getMlvGaloshRawLevels(mlvObject_t * video, float * black_level,
                            float * white_level)
 {
     float black = 0.0f;
-    float white = 1.0f;
+    float white = 65535.0f;
 
-    if (video && video->llrawproc)
+    if (video)
     {
-        int bits = video->llrawproc->dng_bit_depth;
-        if (bits <= 0 || bits > 16) bits = video->RAWI.raw_info.bits_per_pixel;
-        if (bits <= 0 || bits > 16) bits = 16;
+        int bits = video->RAWI.raw_info.bits_per_pixel;
+        if (bits <= 0 || bits > 16) bits = 14;
+        int32_t raw_black = video->RAWI.raw_info.black_level;
+        int32_t raw_white = video->RAWI.raw_info.white_level;
+
+        const int diso_active = video->llrawproc && video->llrawproc->fix_raw
+                             && video->llrawproc->diso_validity
+                             && video->llrawproc->dual_iso;
+        if (diso_active)
+        {
+            if (bits < 14)
+            {
+                const int to14 = 14 - bits;
+                raw_black <<= to14;
+                raw_white <<= to14;
+                bits = 14;
+            }
+            if (raw_white > raw_black && raw_white < raw_black + (1 << 13))
+            {
+                int32_t bd = (int32_t)ceil(log2((double)(raw_white - raw_black)));
+                if (bd < 14)
+                    raw_white = (raw_white - raw_black) * (1 << (14 - bd));
+            }
+        }
 
         const int shift = 16 - bits;
-        black = (float)(video->llrawproc->dng_black_level << shift);
-        white = (float)(video->llrawproc->dng_white_level << shift);
-
-        if (!(white > black) && video->processing)
-        {
-            black = video->processing->black_level;
-            white = video->processing->white_level;
-        }
+        black = (float)(raw_black << shift);
+        white = (float)(raw_white << shift);
     }
-    else if (video && video->processing)
+
+    if (!(white > black) && video && video->processing)
     {
         black = video->processing->black_level;
-        white = video->processing->white_level;
+        white = (float)video->processing->white_level;
     }
 
     if (!(white > black))
     {
         black = 0.0f;
-        white = 1.0f;
+        white = 65535.0f;
     }
 
     *black_level = black;
