@@ -175,9 +175,14 @@ static void galosh_apply_platform_gates(void)
     /* Priority upstream: SG > classic-fast > canonical.  The host falls back
        automatically when the device has no native-64 subgroup. */
     galosh_set_default_env("GALOSH_VK_LUMA_SG", "1");
-    /* Fallback for devices without native-64 subgroups: the host's priority
-     * chain picks SG when eligible, otherwise this bit-exact classic variant. */
+    /* Fallback for devices without native-64 subgroups: o32_pass12_fast causes
+     * heavy register spilling on Apple Silicon / MoltenVK (5x slower), so keep
+     * the canonical pass12 kernel default on macOS. */
+#if defined(__APPLE__)
+    galosh_set_default_env("GALOSH_VK_LUMA_CLASSIC_FAST", "0");
+#else
     galosh_set_default_env("GALOSH_VK_LUMA_CLASSIC_FAST", "1");
+#endif
     galosh_set_default_env("GALOSH_VK_A1_FAST", "1");
     galosh_set_default_env("GALOSH_VK_P0A_FAST", "1");
     /* Fusion is byte-identical but not a win on unified-memory iGPUs, so the
